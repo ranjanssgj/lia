@@ -8,6 +8,7 @@ signal connection_established(session_id: String)
 signal connection_lost(reason: String)
 signal snapshot_received(snapshot: PresentationSnapshot)
 signal outcome_received(action_id: String, outcome: ProtocolTypes.OutcomeClass)
+signal chat_reply_received(turn_id: String, text: String)
 
 enum ClientState {
 	DISCONNECTED,
@@ -165,6 +166,8 @@ func _handle_incoming_frame(frame: Dictionary) -> void:
 				_handle_state_replace(frame.get("body", {}))
 			elif method == ProtocolTypes.METHOD_ACTION_PLAY and kind == ProtocolTypes.KIND_EVENT:
 				_handle_action_play(frame.get("body", {}))
+			elif method == ProtocolTypes.METHOD_CHAT_REPLY and kind == ProtocolTypes.KIND_EVENT:
+				_handle_chat_reply(frame.get("body", {}))
 			elif method == ProtocolTypes.METHOD_SHUTDOWN and kind == ProtocolTypes.KIND_EVENT:
 				disconnect_from_endpoint("Received agent shutdown event")
 			else:
@@ -193,8 +196,12 @@ func _handle_state_replace(body: Dictionary) -> void:
 	emit_signal("snapshot_received", snapshot)
 
 func _handle_action_play(body: Dictionary) -> void:
-	var action_id: String = str(body.get("action_id", ""))
+	if body.size() != 2 or typeof(body.get("action_id")) != TYPE_STRING or typeof(body.get("outcome")) != TYPE_STRING:
+		disconnect_from_endpoint("Malformed action.play body")
+		return
+	var action_id: String = body["action_id"]
 	if action_id.is_empty() or not ProtocolTypes.is_valid_identifier(action_id):
+		disconnect_from_endpoint("Invalid action.play identifier")
 		return
 
 	var outcome: ProtocolTypes.OutcomeClass = ProtocolTypes.OutcomeClass.UNKNOWN_OUTCOME
@@ -204,9 +211,23 @@ func _handle_action_play(body: Dictionary) -> void:
 			"verified_failure": outcome = ProtocolTypes.OutcomeClass.VERIFIED_FAILURE
 			"denied": outcome = ProtocolTypes.OutcomeClass.DENIED
 			"unsupported": outcome = ProtocolTypes.OutcomeClass.UNSUPPORTED
-			_: outcome = ProtocolTypes.OutcomeClass.UNKNOWN_OUTCOME
+			"unknown_outcome": outcome = ProtocolTypes.OutcomeClass.UNKNOWN_OUTCOME
+			_:
+				disconnect_from_endpoint("Invalid action.play outcome")
+				return
 
 	emit_signal("outcome_received", action_id, outcome)
+
+func _handle_chat_reply(body: Dictionary) -> void:
+	if body.size() != 2 or typeof(body.get("turn_id")) != TYPE_STRING or typeof(body.get("text")) != TYPE_STRING:
+		disconnect_from_endpoint("Malformed chat.reply body")
+		return
+	var turn_id: String = body["turn_id"]
+	var reply_text: String = body["text"]
+	if not ProtocolTypes.is_valid_identifier(turn_id) or reply_text.to_utf8_buffer().size() > ProtocolTypes.MAX_TEXT_BYTES:
+		disconnect_from_endpoint("Invalid chat.reply fields")
+		return
+	emit_signal("chat_reply_received", turn_id, reply_text)
 
 func _send_hello_request() -> Error:
 	var frame := {

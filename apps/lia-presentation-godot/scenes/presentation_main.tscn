@@ -1,7 +1,8 @@
-[gd_scene load_steps=3 format=3 uid="uid://cx4vj502n7qia"]
+[gd_scene load_steps=4 format=3 uid="uid://cx4vj502n7qia"]
 
 [ext_resource type="Script" path="res://scripts/presentation_main.gd" id="1_main"]
 [ext_resource type="Script" path="res://scripts/ui/character_view.gd" id="2_char"]
+[ext_resource type="Script" path="res://scripts/ui/presentation_overlay.gd" id="3_overlay"]
 
 [node name="PresentationMain" type="Node"]
 script = ExtResource("1_main")
@@ -14,3 +15,13 @@ anchor_bottom = 1.0
 grow_horizontal = 2
 grow_vertical = 2
 script = ExtResource("2_char")
+
+[node name="PresentationOverlay" type="Control" parent="."]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+script = ExtResource("3_overlay")

@@ -11,6 +11,7 @@
 //! 5. Acknowledgement or delivery is never interpreted as successful execution.
 
 use super::context::{ContextItem, ContextPackage};
+use super::memory::PreferenceMemoryManager;
 use super::providers::{SyntheticModelProvider, SyntheticSpeechProvider};
 use super::types::{
     DataLocality, ModelResponse, ProviderPolicy, Sensitivity, UntrustedToolProposal,
@@ -23,7 +24,14 @@ use crate::hyprland::{
 use crate::presentation_policy::{PermissionAuthority, RiskTier};
 use crate::signatures;
 use crate::store::{AgentStore, CommandClaims, OperationClaims};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+
+static NEXT_TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn new_turn_id(now_us: i64) -> String {
+    let sequence = NEXT_TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("turn-{now_us}-{sequence}")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnResult {
@@ -42,6 +50,18 @@ pub enum TurnResult {
         reason: String,
     },
     Interrupted,
+    PreferenceSaved {
+        key: String,
+        revision: i64,
+    },
+    PreferenceInspected {
+        key: String,
+        value: Option<String>,
+    },
+    PreferenceDeleted {
+        key: String,
+        deleted: bool,
+    },
     Failed {
         error: String,
     },
@@ -88,6 +108,11 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
         self.interrupted.store(true, Ordering::SeqCst);
     }
 
+    /// Clears a stop marker before accepting a subsequent, distinct user turn.
+    pub fn clear_interruption(&self) {
+        self.interrupted.store(false, Ordering::SeqCst);
+    }
+
     /// Handles typed text submission (`chat.input` -> `text_submitted`).
     pub fn process_text_turn(
         &mut self,
@@ -102,7 +127,12 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
             return Ok(TurnResult::Interrupted);
         }
 
-        let turn_id = format!("turn-{}", now_us);
+        if let Some(command) = user_text.strip_prefix("/memory ") {
+            let turn_id = new_turn_id(now_us);
+            return self.process_memory_command(command, &turn_id, clock);
+        }
+
+        let turn_id = new_turn_id(now_us);
         let context_expires_at = now_us + 10_000_000; // 10s TTL bound
 
         let context = ContextPackage::new(
@@ -139,6 +169,51 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
                 self.evaluate_and_dispatch_tool_proposal(proposal, &turn_id, clock)
             }
         }
+    }
+
+    /// Explicit local commands for the single S1 preference supported by this
+    /// slice. The user must opt in with `/memory save`; ordinary prompts are
+    /// never persisted. Preference values remain in SQLite and are not echoed to logs.
+    fn process_memory_command(
+        &mut self,
+        command: &str,
+        turn_id: &str,
+        clock: &impl TrustedClock,
+    ) -> Result<TurnResult, String> {
+        const KEY: &str = "conversation.preference";
+        let mut memory = PreferenceMemoryManager::new(&mut *self.store, self.account_id.clone());
+        if let Some(value) = command.strip_prefix("save ") {
+            let value = value.trim();
+            if value.is_empty() || value.len() > 256 {
+                return Err("Preference must contain 1 to 256 UTF-8 bytes".into());
+            }
+            let record = memory
+                .save_preference(KEY, value, turn_id, clock)
+                .map_err(|error| error.to_string())?;
+            return Ok(TurnResult::PreferenceSaved {
+                key: KEY.into(),
+                revision: record.revision,
+            });
+        }
+        if command.trim() == "show" {
+            let record = memory
+                .inspect_preference(KEY)
+                .map_err(|error| error.to_string())?;
+            return Ok(TurnResult::PreferenceInspected {
+                key: KEY.into(),
+                value: record.map(|record| record.preference_value),
+            });
+        }
+        if command.trim() == "delete" {
+            let deleted = memory
+                .delete_preference(KEY, &format!("event-{turn_id}"), clock)
+                .map_err(|error| error.to_string())?;
+            return Ok(TurnResult::PreferenceDeleted {
+                key: KEY.into(),
+                deleted,
+            });
+        }
+        Err("Use /memory save <preference>, /memory show, or /memory delete".into())
     }
 
     /// Handles push-to-talk speech input (AC-002).

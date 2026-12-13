@@ -10,6 +10,8 @@ pub mod ipc;
 mod presentation_client_tests;
 #[cfg(target_os = "linux")]
 pub mod presentation_policy;
+#[cfg(target_os = "linux")]
+pub mod runtime;
 pub mod signatures;
 mod store;
 mod time;

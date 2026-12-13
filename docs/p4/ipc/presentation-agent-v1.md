@@ -1,7 +1,7 @@
 # Presentation ↔ Device Agent IPC Contract
 
 **Protocol:** presentation-agent/1  
-**Contract revision:** P4 package 0.3.3
+**Contract revision:** P4 package 0.3.4 (additive P5 local-runtime proposal)
 **Status:** Draft — IPC-01 proof pending  
 **Consumers:** Godot presentation process and Rust/Tokio local agent
 
@@ -74,13 +74,14 @@ Each frame uses this envelope:
 | presentation.state.replace | Rust → Godot | Replace the derived visible character/UI state |
 | presentation.state.patch | Rust → Godot | Apply a small versioned presentation update |
 | presentation.action.play | Rust → Godot | Request an animation/gesture/pose by allowlisted action ID |
+| presentation.chat.reply | Rust → Godot | Deliver bounded text for the active local conversation turn |
 | presentation.audio.state | Rust → Godot | Report speech playback state; does not carry credentials or raw microphone input |
 | presentation.health | Bidirectional | Health, frame-budget and asset-load telemetry |
 | presentation.shutdown | Rust → Godot | Graceful renderer shutdown |
 
 The `kind` must agree with the method direction: hello permits request and
 response; ready and user_event permit request; state.replace, state.patch,
-action.play, audio.state and shutdown permit event; health permits request
+action.play, chat.reply, audio.state and shutdown permit event; health permits request
 and response. Unsupported direction/kind pairs fail closed before body
 processing.
 
@@ -104,6 +105,21 @@ versioned with `presentation-agent/1`; unknown properties are rejected.
   bytes matching `[A-Za-z0-9._:-]+`. The base snapshot carries no operation
   outcome or execution authority. Target labels are omitted until a separate
   privacy-reviewed field definition exists.
+- `presentation.action.play` event: exactly `{"action_id":"...","outcome":"verified_success"}`.
+  `action_id` is a bounded identifier and `outcome` is exactly one of
+  `verified_success`, `verified_failure`, `unknown_outcome`, `denied`, or
+  `unsupported`. This event reports an agent-owned result; it is never accepted
+  from the renderer.
+- `presentation.chat.reply` event: exactly
+  `{"turn_id":"...","text":"..."}`. `turn_id` is the originating
+  `presentation.user_event` message ID (also the reply's `correlation_id`);
+  it is a bounded identifier;
+  `text` is a string of at most 8,192 UTF-8 bytes. It is delivered only to the
+  renderer session that submitted the turn. The local IPC transport does not
+  log the body. This additive method carries assistant-visible reply text; it
+  does not carry prompts, provider credentials, tool authority, or memory
+  records. A preference is shown only in response to an explicit
+  `/memory show` user turn.
 
 The snapshot is a complete replacement, not a patch. Its state revision is
 monotonic for the publishing agent generation. Receivers reject unknown

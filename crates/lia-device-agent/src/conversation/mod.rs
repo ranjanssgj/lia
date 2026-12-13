@@ -380,6 +380,68 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_009_preference_commands_flow_through_conversation_coordinator() {
+        let clock = MockClock::new(1_700_000_000_000_000);
+        let transport = MockHyprTransport::new();
+        let mut store = AgentStore::open_in_memory().unwrap();
+        let auth = MockAuth {
+            allowed: HashSet::new(),
+            max_tier: RiskTier::R0,
+        };
+        let mut coordinator = ConversationCoordinator::new(
+            "acc-memory-loop",
+            "dev-memory-loop",
+            "session-memory-loop",
+            &transport,
+            &mut store,
+            &auth,
+        );
+
+        assert!(matches!(
+            coordinator
+                .process_text_turn("/memory save prefers concise replies", &clock)
+                .unwrap(),
+            TurnResult::PreferenceSaved { revision: 1, .. }
+        ));
+        let saved = coordinator
+            .store
+            .get_user_preference("acc-memory-loop", "conversation.preference")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.preference_value, "prefers concise replies");
+        assert!(saved.source_reference_id.starts_with("turn-"));
+        assert_eq!(saved.sensitivity, "S1");
+
+        assert_eq!(
+            coordinator
+                .process_text_turn("/memory show", &clock)
+                .unwrap(),
+            TurnResult::PreferenceInspected {
+                key: "conversation.preference".into(),
+                value: Some("prefers concise replies".into()),
+            }
+        );
+        assert_eq!(
+            coordinator
+                .process_text_turn("/memory delete", &clock)
+                .unwrap(),
+            TurnResult::PreferenceDeleted {
+                key: "conversation.preference".into(),
+                deleted: true,
+            }
+        );
+        assert_eq!(
+            coordinator
+                .process_text_turn("/memory show", &clock)
+                .unwrap(),
+            TurnResult::PreferenceInspected {
+                key: "conversation.preference".into(),
+                value: None,
+            }
+        );
+    }
+
+    #[test]
     fn test_m5_008_end_to_end_vertical_slice_turn_to_verified_window_move_ac001_to_ac011() {
         let clock = std::sync::Arc::new(MockClock::new(1_700_000_000_000_000));
         let transport = MockHyprTransport::new();

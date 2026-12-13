@@ -2,9 +2,11 @@
 
 **Status:** M0–M5 complete and merged; P5 synthetic acceptance verified; see [acceptance report](acceptance-report.md). Live conformance gates remain Not Run.
 **Scope:** The approved first slice in Blueprint §6, on one Linux host, one supported display and one exact Hyprland profile.
-**Authority:** Blueprint v1.14.35 and P4 contract package 0.3.3 (Draft) in this branch.
+**Authority:** Blueprint v1.14.35 and P4 contract package 0.3.3 (Draft), with the additive local presentation reply method proposed in package revision 0.3.4.
 
 **Manual commissioning:** Synthetic implementation is merged, but a user still needs to approve/import a character asset, install the pinned Godot/runtime and device-agent build, configure the target Hyprland profile, and execute the live gate procedures. Track those owner decisions and machine-specific steps in the [manual setup checklist](manual-setup.md). Synthetic status does not mean the app is commissioned on a desktop.
+
+The local runtime bridge is implemented in `crates/lia-device-agent/src/main.rs`. It binds the same-user renderer to an explicit `LIA_RENDERER_PID`, uses the private Unix socket and migrated SQLite store, and supports `--mock-compositor`. The current runtime authority permits presentation/conversation controls and denies R3 desktop changes. Assistant replies use the additive `presentation.chat.reply` method documented in P4 contract revision 0.3.4; all implementation/live conformance gates remain **Not Run**.
 
 P5 proves one complete interaction path across presentation, conversation, fresh desktop context, current authorization, one same-display window move, truthful outcome reporting and one inspectable/deletable low-sensitivity memory. It does not establish general Linux, Windows, mobile, Home Assistant, cloud, or production-provider support.
 

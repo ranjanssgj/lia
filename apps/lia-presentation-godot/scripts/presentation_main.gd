@@ -5,6 +5,7 @@ extends Node
 ## Reference: docs/p5/tasks/M4-godot-presentation.md
 
 @onready var character_view: CharacterView = $CharacterView
+@onready var presentation_overlay: PresentationOverlay = $PresentationOverlay
 
 var ipc_client: PresentationIpcClient
 var state_machine: PresentationStateMachine
@@ -17,10 +18,13 @@ func _ready() -> void:
 
 	ipc_client.snapshot_received.connect(state_machine.handle_snapshot)
 	ipc_client.outcome_received.connect(state_machine.handle_outcome)
+	ipc_client.chat_reply_received.connect(presentation_overlay.show_reply)
 	ipc_client.connection_lost.connect(_on_connection_lost)
 
 	if character_view:
 		character_view.setup(state_machine, user_controls)
+	if presentation_overlay:
+		presentation_overlay.setup(state_machine, user_controls)
 
 	_attempt_connection()
 
