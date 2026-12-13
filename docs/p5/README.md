@@ -4,6 +4,8 @@
 **Scope:** The approved first slice in Blueprint §6, on one Linux host, one supported display and one exact Hyprland profile.
 **Authority:** Blueprint v1.14.35 and P4 contract package 0.3.3 (Draft) in this branch.
 
+**Manual commissioning:** Synthetic implementation is merged, but a user still needs to approve/import a character asset, install the pinned Godot/runtime and device-agent build, configure the target Hyprland profile, and execute the live gate procedures. Track those owner decisions and machine-specific steps in the [manual setup checklist](manual-setup.md). Synthetic status does not mean the app is commissioned on a desktop.
+
 P5 proves one complete interaction path across presentation, conversation, fresh desktop context, current authorization, one same-display window move, truthful outcome reporting and one inspectable/deletable low-sensitivity memory. It does not establish general Linux, Windows, mobile, Home Assistant, cloud, or production-provider support.
 
 ## Readiness rule

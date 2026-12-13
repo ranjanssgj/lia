@@ -1,6 +1,6 @@
 # M4 task plan — Godot presentation
 
-**Status:** Planned; implementation not started. **Gate status:** GODOT-01 and IPC-01 integration remain Not Run.
+**Status:** Synthetic implementation merged; live commissioning remains pending. **Gate status:** GODOT-01 and IPC-01 integration remain Not Run.
 
 **Acceptance conditions:** AC-001, AC-007 and AC-010. The task implements a presentation surface only; it does not execute desktop operations or establish an end-to-end acceptance claim.
 
@@ -43,3 +43,5 @@ Use synthetic data and the mock socket until M2 schemas and policy binding are r
 ## Open decisions
 
 The exact Godot runtime/export-template/plugin set and asset rights review remain open. Do not select them by inference. No character asset, plugin, voice, font or other licensed content is approved by this plan.
+
+Per-machine setup and owner decisions are tracked in the [manual setup checklist](../manual-setup.md). The app currently uses a neutral procedural avatar until a character asset is approved and mapped.

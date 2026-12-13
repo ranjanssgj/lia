@@ -1,6 +1,6 @@
 # M5 task plan — conversation and memory loop
 
-**Status:** Planned; implementation not started. **Gate status:** MODEL-01, SPEECH-01 and MEM-01 remain Not Run.
+**Status:** Synthetic implementation merged; live provider/device commissioning remains pending. **Gate status:** MODEL-01, SPEECH-01 and MEM-01 remain Not Run.
 
 **Acceptance conditions:** AC-002 and AC-009, followed by the end-to-end AC-001–AC-011 regression described in the P5 plan. The first implementation slice uses deterministic synthetic providers and synthetic content; no production provider is selected or contacted.
 
@@ -42,3 +42,5 @@ Retain redacted procedure output under `evidence/MODEL-01/<run-id>/`, `evidence/
 ## Owner decisions — unresolved
 
 Do not select ASR, TTS, LLM, embedding, identity, hosting or storage vendors. The owner must decide whether and when to evaluate live candidates under ADR-143 and the provider-evaluation policy. Hardware/GPU tier, supported languages, hosted evaluation budget/timebox, and project license remain open. This task starts with no live provider, no egress and synthetic fixtures only.
+
+The manual decisions and physical-machine commissioning steps are listed in the [manual setup checklist](../manual-setup.md).
