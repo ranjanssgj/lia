@@ -1,6 +1,7 @@
 # Local runtime bridge verification
 
 **Date:** 2026-12-13  
+**Implementation commit:** `d16bf18aa11e094ff204f045bd5defdb2c24a0ca`
 **Purpose:** Verify the local runtime bridge and synthetic IPC conversation path.  
 **Conformance status:** `IPC-01`, `GODOT-01`, `ADAPTER-01`, `HYPR-01`, `HYPR-02`, `MODEL-01`, `SPEECH-01`, and `MEM-01` remain **Not Run**. This record is not a live-gate result.
 
