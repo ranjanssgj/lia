@@ -6,6 +6,7 @@ extends Control
 
 var _state_machine: PresentationStateMachine
 var _user_controls: UserControls
+var _character_view: CharacterView
 var _panel: PanelContainer
 var _status: Label
 var _reply: Label
@@ -19,10 +20,12 @@ func _ready() -> void:
 
 func setup(
 	state_machine: PresentationStateMachine,
-	user_controls: UserControls
+	user_controls: UserControls,
+	character_view: CharacterView
 ) -> void:
 	_state_machine = state_machine
 	_user_controls = user_controls
+	_character_view = character_view
 	_state_machine.state_changed.connect(_on_state_changed)
 	_state_machine.outcome_displayed.connect(_on_outcome_displayed)
 	_refresh_control_labels()
@@ -92,14 +95,16 @@ func _build_controls() -> void:
 	_lock_button.pressed.connect(_toggle_lock)
 	controls.add_child(_lock_button)
 	var hide := Button.new()
-	hide.text = "Hide controls"
+	hide.text = "Hide character"
 	hide.pressed.connect(_hide_controls)
 	controls.add_child(hide)
+	var show_character := Button.new()
+	show_character.text = "Show character"
+	show_character.pressed.connect(_show_character)
+	controls.add_child(show_character)
 
 func _toggle_panel() -> void:
 	_panel.visible = not _panel.visible
-	if _state_machine != null:
-		_state_machine.user_hidden = not _panel.visible
 
 func _submit_current_text() -> void:
 	_submit_text(_chat_input.text)
@@ -148,6 +153,14 @@ func _hide_controls() -> void:
 	_panel.visible = false
 	if _state_machine != null:
 		_state_machine.user_hidden = true
+	if _character_view != null:
+		_character_view.visible = false
+
+func _show_character() -> void:
+	if _character_view != null:
+		_character_view.visible = true
+	if _state_machine != null:
+		_state_machine.user_hidden = false
 
 func show_reply(_turn_id: String, text: String) -> void:
 	_reply.text = text

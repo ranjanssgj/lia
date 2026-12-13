@@ -24,7 +24,7 @@ func _ready() -> void:
 	if character_view:
 		character_view.setup(state_machine, user_controls)
 	if presentation_overlay:
-		presentation_overlay.setup(state_machine, user_controls)
+		presentation_overlay.setup(state_machine, user_controls, character_view)
 
 	_attempt_connection()
 
