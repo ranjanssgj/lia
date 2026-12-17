@@ -1,0 +1,16 @@
+[package]
+name = "lia-coordinator-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Phase 6 coordinator core: governed context broker, tool validation pipeline, Ed25519/JCS command signer, and control-plane journal semantics"
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = true }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_jcs = "=0.2.0"
+serde_json = "=1.0.154"
+sha2 = "=0.11.1"
+
+[dev-dependencies]
+lia-device-agent = { path = "../lia-device-agent" }
