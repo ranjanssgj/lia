@@ -39,6 +39,11 @@ func _init() -> void:
 	else:
 		failed += 1
 
+	if test_chat_reply_and_action_play_validation():
+		passed += 1
+	else:
+		failed += 1
+
 	print("Test Results: %d passed, %d failed" % [passed, failed])
 	if failed > 0:
 		quit(1)
@@ -228,5 +233,57 @@ func test_placement_precedence() -> bool:
 	# When user_locked is true, placement precedence guarantees user controls lock
 	uc.toggle_lock()
 	assert(sm.user_locked == false)
+
+	return true
+
+func test_chat_reply_and_action_play_validation() -> bool:
+	print("  - test_chat_reply_and_action_play_validation")
+	var ipc := PresentationIpcClient.new()
+	ipc._state = PresentationIpcClient.ClientState.ACTIVE
+	ipc._session_id = "sess-test-1"
+
+	var received_replies := []
+	ipc.chat_reply_received.connect(func(turn_id: String, text: String):
+		received_replies.append({"turn_id": turn_id, "text": text})
+	)
+
+	var received_outcomes := []
+	ipc.outcome_received.connect(func(action_id: String, outcome: ProtocolTypes.OutcomeClass):
+		received_outcomes.append({"action_id": action_id, "outcome": outcome})
+	)
+
+	ipc._handle_incoming_frame({
+		"protocol_version": "1",
+		"message_id": "msg-1",
+		"session_id": "sess-test-1",
+		"kind": "event",
+		"method": "presentation.chat.reply",
+		"body": {"turn_id": "turn-1", "text": "Hello from agent"}
+	})
+	assert(received_replies.size() == 1)
+	assert(received_replies[0]["turn_id"] == "turn-1")
+	assert(received_replies[0]["text"] == "Hello from agent")
+
+	ipc._handle_incoming_frame({
+		"protocol_version": "1",
+		"message_id": "msg-2",
+		"session_id": "sess-test-1",
+		"kind": "event",
+		"method": "presentation.action.play",
+		"body": {"action_id": "desktop.window.move_same_display", "outcome": "denied"}
+	})
+	assert(received_outcomes.size() == 1)
+	assert(received_outcomes[0]["outcome"] == ProtocolTypes.OutcomeClass.DENIED)
+
+	# Malformed action.play with extra field disconnects (fail-closed)
+	ipc._handle_incoming_frame({
+		"protocol_version": "1",
+		"message_id": "msg-3",
+		"session_id": "sess-test-1",
+		"kind": "event",
+		"method": "presentation.action.play",
+		"body": {"action_id": "a", "outcome": "verified_success", "extra": true}
+	})
+	assert(ipc.get_state() == PresentationIpcClient.ClientState.DISCONNECTED)
 
 	return true

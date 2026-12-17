@@ -1,7 +1,6 @@
 //! Runnable local presentation bridge. It connects existing P5 components while
 //! retaining renderer authentication, deterministic policy, and no-egress rules.
 
-use crate::SystemTrustedClock;
 use crate::TrustedClock;
 use crate::conversation::{ConversationCoordinator, TurnResult};
 use crate::hyprland::{
@@ -15,20 +14,71 @@ use crate::presentation_policy::{
     DeterministicPresentationPolicy, PermissionAuthority, ProductionUiRegistry, RiskTier,
     authorize_user_intent,
 };
-use serde_json::json;
+use crate::{AgentStore, SystemTrustedClock};
+use serde_json::{Map, Value, json};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const PREF_PRESENTATION_PAUSED: &str = "presentation.paused";
+const PREF_PRESENTATION_PINNED: &str = "presentation.pinned";
+const PREF_PRESENTATION_LOCKED: &str = "presentation.locked";
+const PREF_PRESENTATION_HIDDEN: &str = "presentation.hidden";
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresentationState {
     pub revision: u64,
     pub paused: bool,
     pub listening: bool,
     pub speaking: bool,
+    pub pinned: bool,
+    pub locked: bool,
+    pub hidden: bool,
+    pub attention_cue: Option<String>,
+}
+
+/// Restores permitted presentation settings (`AC-001`) from the local SQLite store.
+pub fn load_presentation_state(store: &AgentStore, account_id: &str) -> PresentationState {
+    let read_flag = |key: &str| -> bool {
+        store
+            .get_user_preference(account_id, key)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.preference_value == "true")
+    };
+    PresentationState {
+        revision: 0,
+        paused: read_flag(PREF_PRESENTATION_PAUSED),
+        listening: false,
+        speaking: false,
+        pinned: read_flag(PREF_PRESENTATION_PINNED),
+        locked: read_flag(PREF_PRESENTATION_LOCKED),
+        hidden: read_flag(PREF_PRESENTATION_HIDDEN),
+        attention_cue: None,
+    }
+}
+
+fn persist_presentation_flag(
+    store: &mut AgentStore,
+    account_id: &str,
+    key: &str,
+    value: bool,
+    source_reference_id: &str,
+) {
+    let Ok(now_us) = SystemTrustedClock.now_us() else {
+        return;
+    };
+    let _ = store.set_user_preference(
+        account_id,
+        key,
+        if value { "true" } else { "false" },
+        "account",
+        account_id,
+        source_reference_id,
+        now_us,
+    );
 }
 
 /// Default local runtime authority admits presentation events and conversation
@@ -48,6 +98,26 @@ pub fn make_snapshot(session_id: &str, state: &mut PresentationState) -> io::Res
     let now = SystemTrustedClock
         .now_us()
         .map_err(|error| io::Error::other(error.to_string()))?;
+    let pose_id = if state.paused {
+        "paused"
+    } else if state.speaking {
+        "speaking"
+    } else if state.listening {
+        "listening"
+    } else {
+        "idle"
+    };
+    let mut body = Map::new();
+    body.insert("state_revision".into(), json!(state.revision));
+    body.insert("character_id".into(), json!("lia"));
+    body.insert("emotion".into(), json!({"id": "neutral", "intensity": 0.0}));
+    body.insert("pose_id".into(), json!(pose_id));
+    body.insert("speaking".into(), json!(state.speaking));
+    body.insert("listening".into(), json!(state.listening));
+    body.insert("paused".into(), json!(state.paused));
+    if let Some(cue) = &state.attention_cue {
+        body.insert("attention_cue".into(), json!(cue));
+    }
     Ok(Envelope {
         protocol_version: "1".into(),
         message_id: new_message_id()?,
@@ -59,15 +129,7 @@ pub fn make_snapshot(session_id: &str, state: &mut PresentationState) -> io::Res
         method: "presentation.state.replace".into(),
         sent_at: crate::time::format_rfc3339_us(now),
         deadline_at: None,
-        body: json!({
-            "state_revision": state.revision,
-            "character_id": "lia",
-            "emotion": {"id": "neutral", "intensity": 0.0},
-            "pose_id": "idle",
-            "speaking": state.speaking,
-            "listening": state.listening,
-            "paused": state.paused
-        }),
+        body: Value::Object(body),
     })
 }
 
@@ -162,6 +224,7 @@ where
     let control = authorized.intent().body.control_id.as_str();
     let mut reply: Option<String> = None;
     let mut outcome: Option<(String, String)> = None;
+    state.attention_cue = None;
 
     match control {
         "chat.input" => {
@@ -177,14 +240,24 @@ where
             {
                 TurnResult::TextReply(text) => reply = Some(text),
                 TurnResult::Refused { .. } => {
-                    reply = Some("I can't help with that request.".into())
+                    state.attention_cue = Some("refused".into());
+                    reply = Some("I can't help with that request.".into());
                 }
-                TurnResult::Interrupted => reply = Some("The turn was stopped.".into()),
+                TurnResult::Interrupted => {
+                    state.attention_cue = Some("interrupted".into());
+                    reply = Some("The turn was stopped.".into());
+                }
+                TurnResult::ConfirmationRequired { summary, .. } => {
+                    state.attention_cue = Some("confirmation_required".into());
+                    reply = Some(summary);
+                }
                 TurnResult::PermissionDenied { action_key } => {
+                    state.attention_cue = Some("denied".into());
                     reply = Some("That action is not authorized in this local runtime.".into());
                     outcome = Some((action_key, "denied".into()));
                 }
                 TurnResult::UnsupportedCapability { tool_name } => {
+                    state.attention_cue = Some("unsupported".into());
                     reply = Some("That capability is not available.".into());
                     outcome = Some((tool_name, "unsupported".into()));
                 }
@@ -199,11 +272,13 @@ where
                         "verified_failure" => "The window move failed.",
                         _ => "The window move outcome is unknown; it needs reconciliation.",
                     };
+                    state.attention_cue = Some(result_outcome.into());
                     reply = Some(text.into());
                     outcome = Some((tool_name, result_outcome.into()));
                 }
-                TurnResult::Failed { .. } => {
-                    reply = Some("The request could not be completed safely.".into());
+                TurnResult::Failed { error } => {
+                    state.attention_cue = Some("verified_failure".into());
+                    reply = Some(error);
                     outcome = Some((
                         "desktop.window.move_same_display".into(),
                         "unknown_outcome".into(),
@@ -226,11 +301,65 @@ where
         }
         "chat.stop" => {
             coordinator.request_interruption();
+            state.attention_cue = Some("interrupted".into());
             reply = Some("Stop requested.".into());
         }
-        "presentation.pause" => state.paused = true,
-        "presentation.resume" => state.paused = false,
-        "panel.hide" | "panel.pin" | "panel.lock" | "panel.reposition" => {}
+        "presentation.pause" => {
+            state.paused = true;
+            let account = coordinator.account_id.clone();
+            persist_presentation_flag(
+                coordinator.store,
+                &account,
+                PREF_PRESENTATION_PAUSED,
+                true,
+                &envelope.message_id,
+            );
+        }
+        "presentation.resume" => {
+            state.paused = false;
+            let account = coordinator.account_id.clone();
+            persist_presentation_flag(
+                coordinator.store,
+                &account,
+                PREF_PRESENTATION_PAUSED,
+                false,
+                &envelope.message_id,
+            );
+        }
+        "panel.hide" => {
+            state.hidden = !state.hidden;
+            let account = coordinator.account_id.clone();
+            persist_presentation_flag(
+                coordinator.store,
+                &account,
+                PREF_PRESENTATION_HIDDEN,
+                state.hidden,
+                &envelope.message_id,
+            );
+        }
+        "panel.pin" => {
+            state.pinned = !state.pinned;
+            let account = coordinator.account_id.clone();
+            persist_presentation_flag(
+                coordinator.store,
+                &account,
+                PREF_PRESENTATION_PINNED,
+                state.pinned,
+                &envelope.message_id,
+            );
+        }
+        "panel.lock" => {
+            state.locked = !state.locked;
+            let account = coordinator.account_id.clone();
+            persist_presentation_flag(
+                coordinator.store,
+                &account,
+                PREF_PRESENTATION_LOCKED,
+                state.locked,
+                &envelope.message_id,
+            );
+        }
+        "panel.reposition" => {}
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

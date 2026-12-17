@@ -242,8 +242,106 @@ fn local_runtime_handshake_chat_outcome_and_preference_lifecycle() {
         "No preference is saved."
     );
 
+    // Verify idle session stays connected past 300ms poll timeout
+    sleep(Duration::from_millis(350));
+    send_user_event(
+        &mut stream,
+        &session_id,
+        5,
+        "presentation.pause",
+        "clicked",
+        None,
+    );
+    let paused_state = read_frame(&mut stream).unwrap();
+    assert_eq!(paused_state.method, "presentation.state.replace");
+    assert_eq!(paused_state.body["paused"], true);
+    assert_eq!(paused_state.body["pose_id"], "paused");
+
     drop(stream);
     drop(child);
+    assert!(
+        !socket_path.exists(),
+        "clean shutdown should remove the socket"
+    );
+
+    // Restart agent against same DB and confirm paused presentation state is restored (AC-001)
+    let restarted = Command::new(env!("CARGO_BIN_EXE_lia-device-agent"))
+        .arg("--mock-compositor")
+        .arg("--allow-confirmed-window-move")
+        .arg("--db")
+        .arg(&db_path)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("LIA_RENDERER_PID", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let restarted = RuntimeProcess(restarted);
+
+    let mut stream2 = None;
+    for _ in 0..100 {
+        if socket_path.exists()
+            && let Ok(connection) = UnixStream::connect(&socket_path)
+        {
+            stream2 = Some(connection);
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    let mut stream2 = stream2.expect("restarted runtime socket should become available");
+    stream2
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write_frame(
+        &mut stream2,
+        &envelope(
+            None,
+            None,
+            "presentation.hello",
+            serde_json::json!({"protocol_version":"1"}),
+        ),
+    )
+    .unwrap();
+    let hello2 = read_frame(&mut stream2).unwrap();
+    let session_id_2 = hello2.session_id.unwrap();
+    write_frame(
+        &mut stream2,
+        &envelope(
+            Some(session_id_2.clone()),
+            None,
+            "presentation.ready",
+            serde_json::json!({"ready":true}),
+        ),
+    )
+    .unwrap();
+    let restored = read_frame(&mut stream2).unwrap();
+    assert_eq!(restored.method, "presentation.state.replace");
+    assert_eq!(restored.body["paused"], true);
+    assert_eq!(restored.body["pose_id"], "paused");
+
+    // With --allow-confirmed-window-move, move requests yield explicit confirmation prompt
+    send_user_event(
+        &mut stream2,
+        &session_id_2,
+        0,
+        "chat.input",
+        "text_submitted",
+        Some("Move active window to left"),
+    );
+    let confirm_state = read_frame(&mut stream2).unwrap();
+    assert_eq!(confirm_state.body["attention_cue"], "confirmation_required");
+    let confirm_reply = read_frame(&mut stream2).unwrap();
+    assert!(
+        confirm_reply.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("/approve ")
+    );
+
+    drop(stream2);
+    drop(restarted);
     assert!(
         !socket_path.exists(),
         "clean shutdown should remove the socket"

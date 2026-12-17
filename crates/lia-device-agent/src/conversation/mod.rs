@@ -566,4 +566,148 @@ mod tests {
             "Window titles must never leak into outbox"
         );
     }
+
+    #[test]
+    fn test_m5_009_single_use_move_confirmation_window_capabilities_and_ptt() {
+        let clock = std::sync::Arc::new(MockClock::new(1_760_000_000_000_000));
+        let mut store = AgentStore::open_in_memory_with_clock(clock.clone()).unwrap();
+        let transport = MockHyprTransport::new();
+        let window_addr = "0x55a8f2c3b1a0";
+
+        let active_window_json = serde_json::json!({
+            "address": window_addr,
+            "mapped": true,
+            "hidden": false,
+            "at": [50, 50],
+            "size": [800, 600],
+            "workspace": {"id": 1, "name": "1"},
+            "monitor": 0,
+            "class": "org.mozilla.firefox",
+            "title": "CONFIDENTIAL Window Title"
+        })
+        .to_string();
+
+        let monitor_json = serde_json::json!([{
+            "id": 0,
+            "name": "DP-1",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "reserved": [0, 40, 0, 0]
+        }])
+        .to_string();
+
+        let post_move_active_window_json = serde_json::json!({
+            "address": window_addr,
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 100],
+            "size": [800, 600],
+            "workspace": {"id": 1, "name": "1"},
+            "monitor": 0,
+            "class": "org.mozilla.firefox",
+            "title": "CONFIDENTIAL Window Title"
+        })
+        .to_string();
+
+        transport.set_query("j/activewindow", Ok(active_window_json.clone()));
+        transport.set_query("j/monitors", Ok(monitor_json));
+        transport.set_dispatch(
+            &format!("dispatch movewindowpixel exact 100 100,address:{window_addr}"),
+            Ok("ok".into()),
+        );
+
+        // Base authority allows only R0/R1 (no standing R3 grant)
+        let auth = MockAuth {
+            allowed: HashSet::from(["ui.chat.submit".into()]),
+            max_tier: RiskTier::R1,
+        };
+
+        let mut coord = ConversationCoordinator::new(
+            "acc-confirm",
+            "dev-confirm",
+            "session-confirm-1",
+            &transport,
+            &mut store,
+            &auth,
+        )
+        .with_confirmed_move_enabled(true);
+
+        // /window and /capabilities redact window titles
+        let win_reply = coord.process_text_turn("/window", clock.as_ref()).unwrap();
+        match win_reply {
+            TurnResult::TextReply(text) => {
+                assert!(text.contains(window_addr));
+                assert!(!text.contains("CONFIDENTIAL"));
+            }
+            other => panic!("Expected redacted window summary, got {other:?}"),
+        }
+
+        let cap_reply = coord
+            .process_text_turn("/capabilities", clock.as_ref())
+            .unwrap();
+        match cap_reply {
+            TurnResult::TextReply(text) => {
+                assert!(text.contains("desktop.window.move_same_display"));
+                assert!(!text.contains("CONFIDENTIAL"));
+            }
+            other => panic!("Expected capability summary, got {other:?}"),
+        }
+
+        // /ptt triggers push-to-talk transcription and yields ConfirmationRequired (not immediate execution!)
+        let ptt_res = coord
+            .process_text_turn("/ptt token://voice/move_window", clock.as_ref())
+            .unwrap();
+        let conf_id = match ptt_res {
+            TurnResult::ConfirmationRequired {
+                confirmation_id,
+                action_key,
+                ..
+            } => {
+                assert_eq!(action_key, "desktop.window.move_same_display");
+                confirmation_id
+            }
+            other => panic!("Expected ConfirmationRequired, got {other:?}"),
+        };
+
+        // Queue active-window pre-check + post-move read-back
+        transport.set_query("j/activewindow", Ok(active_window_json));
+        transport.push_query("j/activewindow", Ok(post_move_active_window_json));
+
+        // Explicit single-use approval executes once
+        let approved = coord
+            .process_text_turn(&format!("/approve {conf_id}"), clock.as_ref())
+            .unwrap();
+        assert!(matches!(
+            approved,
+            TurnResult::OperationExecuted {
+                result: MoveOperationResult::VerifiedSuccess { .. },
+                ..
+            }
+        ));
+
+        // Replaying the same confirmation_id fails closed (no standing grant)
+        let replay = coord
+            .process_text_turn(&format!("/approve {conf_id}"), clock.as_ref())
+            .unwrap();
+        assert!(matches!(replay, TurnResult::PermissionDenied { .. }));
+
+        // Subsequent move request still requires a fresh confirmation
+        let second = coord
+            .process_text_turn("Move active window to left", clock.as_ref())
+            .unwrap();
+        let conf_id_2 = match second {
+            TurnResult::ConfirmationRequired {
+                confirmation_id, ..
+            } => confirmation_id,
+            other => panic!("Expected ConfirmationRequired, got {other:?}"),
+        };
+
+        // Explicit /deny cancels cleanly
+        let denied = coord
+            .process_text_turn(&format!("/deny {conf_id_2}"), clock.as_ref())
+            .unwrap();
+        assert!(matches!(denied, TurnResult::TextReply(_)));
+    }
 }

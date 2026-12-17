@@ -19,7 +19,7 @@ use super::types::{
 use crate::TrustedClock;
 use crate::hyprland::{
     HyprlandTransport, MoveOperationResult, SameDisplayMoveCommand, execute_and_record_move,
-    inspect_active_window, inspect_work_area,
+    generate_hyprland_manifest, inspect_active_window, inspect_work_area,
 };
 use crate::presentation_policy::{PermissionAuthority, RiskTier};
 use crate::signatures;
@@ -27,10 +27,19 @@ use crate::store::{AgentStore, CommandClaims, OperationClaims};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 static NEXT_TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const CONFIRMATION_TTL_US: i64 = 30_000_000;
 
 fn new_turn_id(now_us: i64) -> String {
     let sequence = NEXT_TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("turn-{now_us}-{sequence}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMoveConfirmation {
+    pub confirmation_id: String,
+    pub proposal: UntrustedToolProposal,
+    pub arguments_sha256: [u8; 32],
+    pub expires_at_us: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +48,11 @@ pub enum TurnResult {
     OperationExecuted {
         tool_name: String,
         result: MoveOperationResult,
+    },
+    ConfirmationRequired {
+        confirmation_id: String,
+        action_key: String,
+        summary: String,
     },
     PermissionDenied {
         action_key: String,
@@ -78,6 +92,8 @@ pub struct ConversationCoordinator<'a, T: HyprlandTransport, A: PermissionAuthor
     pub store: &'a mut AgentStore,
     pub authority: &'a A,
     pub interrupted: AtomicBool,
+    pub confirmed_move_enabled: bool,
+    pending_confirmation: Option<PendingMoveConfirmation>,
 }
 
 impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'a, T, A> {
@@ -100,7 +116,17 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
             store,
             authority,
             interrupted: AtomicBool::new(false),
+            confirmed_move_enabled: false,
+            pending_confirmation: None,
         }
+    }
+
+    /// Enables interactive single-use user confirmation for R3 window moves
+    /// when the session's base authority does not hold a standing R3 grant.
+    /// Confirmations are one-shot and bound to exact arguments; never a standing grant.
+    pub fn with_confirmed_move_enabled(mut self, enabled: bool) -> Self {
+        self.confirmed_move_enabled = enabled;
+        self
     }
 
     /// Signals immediate user interruption (AC-002 / chat.stop).
@@ -130,6 +156,29 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
         if let Some(command) = user_text.strip_prefix("/memory ") {
             let turn_id = new_turn_id(now_us);
             return self.process_memory_command(command, &turn_id, clock);
+        }
+
+        if let Some(audio_token) = user_text.strip_prefix("/ptt ") {
+            return self.process_push_to_talk(audio_token.trim(), clock);
+        }
+
+        if user_text.trim() == "/window" {
+            let turn_id = new_turn_id(now_us);
+            return Ok(self.inspect_active_window_summary(&turn_id, clock));
+        }
+
+        if user_text.trim() == "/capabilities" {
+            let turn_id = new_turn_id(now_us);
+            return Ok(self.inspect_capabilities_summary(&turn_id, now_us, clock));
+        }
+
+        if let Some(confirmation_id) = user_text.strip_prefix("/approve ") {
+            let turn_id = new_turn_id(now_us);
+            return self.approve_pending_move(confirmation_id.trim(), &turn_id, now_us, clock);
+        }
+
+        if let Some(confirmation_id) = user_text.strip_prefix("/deny ") {
+            return Ok(self.deny_pending_move(confirmation_id.trim()));
         }
 
         let turn_id = new_turn_id(now_us);
@@ -166,8 +215,119 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
             ModelResponse::Refused(reason) => Ok(TurnResult::Refused { reason }),
             ModelResponse::Text(reply) => Ok(TurnResult::TextReply(reply)),
             ModelResponse::ToolProposal(proposal) => {
-                self.evaluate_and_dispatch_tool_proposal(proposal, &turn_id, clock)
+                self.evaluate_and_dispatch_tool_proposal(proposal, &turn_id, now_us, clock, false)
             }
+        }
+    }
+
+    fn inspect_active_window_summary(
+        &self,
+        turn_id: &str,
+        clock: &impl TrustedClock,
+    ) -> TurnResult {
+        match inspect_active_window(self.transport, clock, turn_id) {
+            Ok(snapshot) => {
+                let area = inspect_work_area(self.transport, snapshot.identity.monitor_id);
+                let area_summary = match area {
+                    Ok(work_area) => format!(
+                        "; work area ({}, {}, {}x{})",
+                        work_area.x, work_area.y, work_area.width, work_area.height
+                    ),
+                    Err(_) => String::new(),
+                };
+                TurnResult::TextReply(format!(
+                    "Active window {} ({}) on monitor {} workspace {}: {}x{} at ({}, {}){}",
+                    snapshot.identity.address,
+                    snapshot.app_class,
+                    snapshot.identity.monitor_id,
+                    snapshot.identity.workspace_id,
+                    snapshot.geometry.width,
+                    snapshot.geometry.height,
+                    snapshot.geometry.x,
+                    snapshot.geometry.y,
+                    area_summary
+                ))
+            }
+            Err(err) => TurnResult::Failed {
+                error: format!("Window observation unavailable: {err}"),
+            },
+        }
+    }
+
+    fn inspect_capabilities_summary(
+        &self,
+        turn_id: &str,
+        now_us: i64,
+        clock: &impl TrustedClock,
+    ) -> TurnResult {
+        let windows = match inspect_active_window(self.transport, clock, turn_id) {
+            Ok(snapshot) => vec![snapshot],
+            Err(_) => Vec::new(),
+        };
+        let observed_at = crate::time::format_rfc3339_us(now_us);
+        let expires_at = crate::time::format_rfc3339_us(now_us + 10_000_000);
+        let manifest = generate_hyprland_manifest(
+            &self.device_id,
+            &self.account_id,
+            1,
+            &observed_at,
+            &expires_at,
+            &windows,
+        );
+        let cap_ids: Vec<&str> = manifest
+            .capabilities
+            .iter()
+            .map(|c| c.capability_id.as_str())
+            .collect();
+        TurnResult::TextReply(format!(
+            "Declared local capabilities (v{}): {} | active windows observed: {} | confirmed R3 move enabled: {}",
+            manifest.contract_version,
+            cap_ids.join(", "),
+            manifest.resources.len(),
+            self.confirmed_move_enabled
+        ))
+    }
+
+    fn approve_pending_move(
+        &mut self,
+        confirmation_id: &str,
+        turn_id: &str,
+        now_us: i64,
+        clock: &impl TrustedClock,
+    ) -> Result<TurnResult, String> {
+        let action_key = "desktop.window.move_same_display";
+        if !self.confirmed_move_enabled && !self.authority.has_permission(action_key, RiskTier::R3)
+        {
+            self.pending_confirmation = None;
+            return Ok(TurnResult::PermissionDenied {
+                action_key: action_key.to_string(),
+            });
+        }
+        let Some(pending) = self.pending_confirmation.take() else {
+            return Ok(TurnResult::PermissionDenied {
+                action_key: action_key.to_string(),
+            });
+        };
+        if pending.confirmation_id != confirmation_id || now_us >= pending.expires_at_us {
+            return Ok(TurnResult::PermissionDenied {
+                action_key: action_key.to_string(),
+            });
+        }
+        let current_hash = signatures::sha256(pending.proposal.arguments_json.as_bytes());
+        if current_hash != pending.arguments_sha256 {
+            return Ok(TurnResult::PermissionDenied {
+                action_key: action_key.to_string(),
+            });
+        }
+        self.evaluate_and_dispatch_tool_proposal(pending.proposal, turn_id, now_us, clock, true)
+    }
+
+    fn deny_pending_move(&mut self, confirmation_id: &str) -> TurnResult {
+        match self.pending_confirmation.take() {
+            Some(pending) if pending.confirmation_id == confirmation_id => {
+                TurnResult::TextReply("Pending window move confirmation cancelled.".into())
+            }
+            _ => TurnResult::TextReply("No matching pending confirmation.".into()),
         }
     }
 
@@ -235,7 +395,9 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
         &mut self,
         proposal: UntrustedToolProposal,
         turn_id: &str,
+        now_us: i64,
         clock: &impl TrustedClock,
+        single_use_confirmed: bool,
     ) -> Result<TurnResult, String> {
         // Broker check 1: Capability allowlist
         if proposal.tool_name != "desktop.window.move_same_display" {
@@ -256,9 +418,29 @@ impl<'a, T: HyprlandTransport, A: PermissionAuthority> ConversationCoordinator<'
             .and_then(|v| v.as_i64())
             .ok_or("Missing target_y")? as i32;
 
-        // Broker check 3: Permission check
+        // Broker check 3: Permission check (never infer a standing grant from chat)
         let action_key = "desktop.window.move_same_display";
-        if !self.authority.has_permission(action_key, RiskTier::R3) {
+        let base_permitted = self.authority.has_permission(action_key, RiskTier::R3);
+        let explicitly_confirmed = single_use_confirmed && self.confirmed_move_enabled;
+        if !base_permitted && !explicitly_confirmed {
+            if self.confirmed_move_enabled {
+                let seq = NEXT_TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let confirmation_id = format!("confirm-{seq}");
+                let arguments_sha256 = signatures::sha256(proposal.arguments_json.as_bytes());
+                self.pending_confirmation = Some(PendingMoveConfirmation {
+                    confirmation_id: confirmation_id.clone(),
+                    proposal,
+                    arguments_sha256,
+                    expires_at_us: now_us.saturating_add(CONFIRMATION_TTL_US),
+                });
+                return Ok(TurnResult::ConfirmationRequired {
+                    confirmation_id: confirmation_id.clone(),
+                    action_key: action_key.to_string(),
+                    summary: format!(
+                        "Confirm single-use same-display window move to ({target_x}, {target_y}) with `/approve {confirmation_id}` or `/deny {confirmation_id}`."
+                    ),
+                });
+            }
             return Ok(TurnResult::PermissionDenied {
                 action_key: action_key.to_string(),
             });

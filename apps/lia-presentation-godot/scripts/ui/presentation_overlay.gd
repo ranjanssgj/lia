@@ -14,6 +14,8 @@ var _chat_input: LineEdit
 var _pause_button: Button
 var _pin_button: Button
 var _lock_button: Button
+var _confirm_row: HBoxContainer
+var _pending_confirmation_id: String = ""
 
 func _ready() -> void:
 	_build_controls()
@@ -103,6 +105,37 @@ func _build_controls() -> void:
 	show_character.pressed.connect(_show_character)
 	controls.add_child(show_character)
 
+	var quick_row := HBoxContainer.new()
+	column.add_child(quick_row)
+	var win_btn := Button.new()
+	win_btn.text = "Window"
+	win_btn.pressed.connect(func(): _submit_text("/window"))
+	quick_row.add_child(win_btn)
+	var cap_btn := Button.new()
+	cap_btn.text = "Capabilities"
+	cap_btn.pressed.connect(func(): _submit_text("/capabilities"))
+	quick_row.add_child(cap_btn)
+	var mem_btn := Button.new()
+	mem_btn.text = "Memory"
+	mem_btn.pressed.connect(func(): _submit_text("/memory show"))
+	quick_row.add_child(mem_btn)
+	var ptt_btn := Button.new()
+	ptt_btn.text = "PTT demo"
+	ptt_btn.pressed.connect(func(): _submit_text("/ptt token://voice/hello_lia"))
+	quick_row.add_child(ptt_btn)
+
+	_confirm_row = HBoxContainer.new()
+	_confirm_row.visible = false
+	column.add_child(_confirm_row)
+	var approve_btn := Button.new()
+	approve_btn.text = "Approve move"
+	approve_btn.pressed.connect(_approve_pending)
+	_confirm_row.add_child(approve_btn)
+	var deny_btn := Button.new()
+	deny_btn.text = "Deny move"
+	deny_btn.pressed.connect(_deny_pending)
+	_confirm_row.add_child(deny_btn)
+
 func _toggle_panel() -> void:
 	_panel.visible = not _panel.visible
 
@@ -165,6 +198,38 @@ func _show_character() -> void:
 func show_reply(_turn_id: String, text: String) -> void:
 	_reply.text = text
 	_status.text = "Agent status: reply received"
+	_update_confirmation_prompt(text)
+
+func _update_confirmation_prompt(text: String) -> void:
+	var regex := RegEx.new()
+	regex.compile("/approve\\s+(confirm-[A-Za-z0-9._:-]+)")
+	var match_res := regex.search(text)
+	if match_res != null:
+		_pending_confirmation_id = match_res.get_string(1)
+		if _confirm_row != null:
+			_confirm_row.visible = true
+	else:
+		_pending_confirmation_id = ""
+		if _confirm_row != null:
+			_confirm_row.visible = false
+
+func _approve_pending() -> void:
+	if _pending_confirmation_id.is_empty():
+		return
+	var id := _pending_confirmation_id
+	_pending_confirmation_id = ""
+	if _confirm_row != null:
+		_confirm_row.visible = false
+	_submit_text("/approve %s" % id)
+
+func _deny_pending() -> void:
+	if _pending_confirmation_id.is_empty():
+		return
+	var id := _pending_confirmation_id
+	_pending_confirmation_id = ""
+	if _confirm_row != null:
+		_confirm_row.visible = false
+	_submit_text("/deny %s" % id)
 
 func _on_state_changed(_old_state: ProtocolTypes.PresentationState, new_state: ProtocolTypes.PresentationState) -> void:
 	_status.text = "Agent status: %s" % _state_label(new_state)

@@ -5,10 +5,11 @@ use lia_device_agent::hyprland::{
     HyprlandAdapterService, HyprlandCacheInvalidator, HyprlandError, HyprlandSocketClient,
     HyprlandTransport, spawn_event_listener,
 };
-use lia_device_agent::ipc::{PresentationSession, PrivateSocket};
+use lia_device_agent::ipc::{PresentationSession, PrivateSocket, RendererSupervisor};
 use lia_device_agent::presentation_policy::{PermissionAuthority, ProductionUiRegistry};
 use lia_device_agent::runtime::{
-    LocalPresentationAuthority, PresentationState, handle_intent, make_snapshot, wait_readable,
+    LocalPresentationAuthority, handle_intent, load_presentation_state, make_snapshot,
+    wait_readable,
 };
 use lia_device_agent::{AgentStore, SystemTrustedClock, TrustedClock};
 use std::env;
@@ -17,6 +18,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -97,20 +99,42 @@ fn main() {
 
 fn run() -> io::Result<()> {
     let mut mock_compositor = false;
+    let mut allow_confirmed_window_move = false;
     let mut configured_db: Option<PathBuf> = None;
+    let mut renderer_program: Option<String> = None;
+    let mut renderer_args: Vec<String> = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mock-compositor" => mock_compositor = true,
+            "--allow-confirmed-window-move" => allow_confirmed_window_move = true,
             "--db" => {
                 let value = args.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--db requires a path")
                 })?;
                 configured_db = Some(PathBuf::from(value));
             }
+            "--launch-renderer" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--launch-renderer requires an executable path",
+                    )
+                })?;
+                renderer_program = Some(value);
+            }
+            "--renderer-arg" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--renderer-arg requires a value",
+                    )
+                })?;
+                renderer_args.push(value);
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: lia-device-agent [--mock-compositor] [--db PATH]\nRenderer PID is supplied via LIA_RENDERER_PID."
+                    "Usage: lia-device-agent [--mock-compositor] [--allow-confirmed-window-move] [--db PATH] [--launch-renderer BIN [--renderer-arg ARG]...]\nIf --launch-renderer is omitted, supply renderer PID via LIA_RENDERER_PID."
                 );
                 return Ok(());
             }
@@ -124,16 +148,6 @@ fn run() -> io::Result<()> {
     }
 
     install_signal_handlers()?;
-    let expected_pid = env::var("LIA_RENDERER_PID")
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "LIA_RENDERER_PID is required"))?
-        .parse::<i32>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid LIA_RENDERER_PID"))?;
-    if expected_pid <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid LIA_RENDERER_PID",
-        ));
-    }
 
     let runtime_root = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -208,12 +222,59 @@ fn run() -> io::Result<()> {
         transport_ref,
         &mut store,
         &authority,
-    );
+    )
+    .with_confirmed_move_enabled(allow_confirmed_window_move);
 
     let endpoint = PrivateSocket::bind(&socket_path)?;
     endpoint.listener().set_nonblocking(true)?;
+
+    let mut supervisor = if let Some(program) = renderer_program {
+        let mut command = Command::new(program);
+        command.args(&renderer_args);
+        Some(RendererSupervisor::launch(command)?)
+    } else {
+        None
+    };
+
+    let mut expected_pid = if let Some(sup) = supervisor.as_ref() {
+        sup.expected_peer().1
+    } else {
+        let pid = env::var("LIA_RENDERER_PID")
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "LIA_RENDERER_PID or --launch-renderer is required",
+                )
+            })?
+            .parse::<i32>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid LIA_RENDERER_PID"))?;
+        if pid <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid LIA_RENDERER_PID",
+            ));
+        }
+        pid
+    };
+
     eprintln!("lia-device-agent: listening for the configured renderer");
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        if let Some(sup) = supervisor.as_mut() {
+            match sup.restart_if_exited() {
+                Ok(true) => {
+                    expected_pid = sup.expected_peer().1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!(
+                        "lia-device-agent: renderer supervisor stopped ({})",
+                        error.kind()
+                    );
+                    break;
+                }
+            }
+        }
+
         match endpoint.accept_authenticated(unsafe { libc::geteuid() }, expected_pid) {
             Ok((mut stream, _peer)) => {
                 if let Err(error) =
@@ -241,6 +302,7 @@ fn run() -> io::Result<()> {
     }
 
     event_shutdown.store(true, Ordering::SeqCst);
+    drop(supervisor);
     drop(endpoint);
     if let Some(thread) = event_thread {
         let _ = thread.join();
@@ -265,10 +327,13 @@ where
         || clock.now_us().unwrap_or(0),
         Duration::from_secs(1),
     )?;
-    let mut state = PresentationState::default();
+    let mut state = load_presentation_state(coordinator.store, &coordinator.account_id);
     let initial = make_snapshot(session.session_id(), &mut state)?;
     session.send_snapshot(stream, &initial, Duration::from_secs(1))?;
-    while !SHUTDOWN.load(Ordering::SeqCst) && wait_readable(stream, Duration::from_millis(250))? {
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        if !wait_readable(stream, Duration::from_millis(250))? {
+            continue;
+        }
         match session.receive_user_event(
             stream,
             || clock.now_us().unwrap_or(0),
